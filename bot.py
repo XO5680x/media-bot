@@ -221,7 +221,7 @@ async def resolve_imdb_id(query: str, media_type: str = "movie", year: int | Non
 
 async def _run_nuvio_plugin(
     p: dict, imdb_id: str, media_type: str, season: int | None, episode: int | None, q_low: str, l_low: str
-) -> list[str]:
+) -> list[dict]:
     cmd = ["node", "/home/ubuntu/media-bot/nuvio_runner.js", p["path"], imdb_id, media_type]
     if season and episode:
         cmd.extend([str(season), str(episode)])
@@ -245,10 +245,10 @@ async def _run_nuvio_plugin(
                 q_ok = q_low in t_low
             l_ok = (not l_low) or (l_low in t_low)
             if q_ok and l_ok:
-                matched.append(f"[Nuvio:{p['name']}] {title}\n`{url}`")
+                matched.append({"source": f"Nuvio:{p['name']}", "title": title, "link": url})
     except Exception:
         return []
-    return matched[:4]
+    return matched[:5]
 
 
 async def search_nuvio_plugins(
@@ -258,23 +258,22 @@ async def search_nuvio_plugins(
     episode: int | None = None,
     quality: str | None = None,
     language: str | None = None,
-) -> str:
+) -> list[dict]:
     if not os.path.exists(NUVIO_FILE):
-        return ""
+        return []
     try:
         with open(NUVIO_FILE, "r", encoding="utf-8") as f:
             plugins = json.load(f)
     except Exception:
-        return ""
+        return []
     if not plugins:
-        return ""
+        return []
     q_low = (quality or "").lower()
     l_low = (language or "").lower()
     batches = await asyncio.gather(
         *[_run_nuvio_plugin(p, imdb_id, media_type, season, episode, q_low, l_low) for p in plugins]
     )
-    results = [item for batch in batches for item in batch]
-    return "\n".join(results)
+    return [item for batch in batches for item in batch]
 
 
 async def search_media_all(
@@ -290,19 +289,30 @@ async def search_media_all(
     if not imdb_id:
         return f"Could not find IMDb ID for `{query}`."
     stream_id = f"{imdb_id}:{season}:{episode}" if (media_type == "series" and season and episode and ":" not in imdb_id) else imdb_id
-    stremio_items, nuvio_res = await asyncio.gather(
+    stremio_items, nuvio_items = await asyncio.gather(
         search_stremio_addons(stream_id, media_type, quality, language),
         search_nuvio_plugins(imdb_id, media_type, season, episode, quality, language),
     )
     LAST_RESULTS.clear()
     out = [f"**{title_label}** (`{stream_id}`)"]
-    for idx, item in enumerate(stremio_items, start=1):
-        LAST_RESULTS[idx] = item
-        out.append(f"**{idx}.** [{item['source']}] {item['title']}")
-    if not stremio_items:
-        out.append("No streams found across configured addons.")
-    if nuvio_res:
-        out.append(nuvio_res)
+    idx = 1
+    out.append("\n**Stremio Addons:**")
+    if stremio_items:
+        for item in stremio_items:
+            LAST_RESULTS[idx] = item
+            out.append(f"**{idx}.** [{item['source']}] {item['title']}")
+            idx += 1
+    else:
+        out.append("No streams found across Stremio addons.")
+
+    out.append("\n**Nuvio Plugins:**")
+    if nuvio_items:
+        for item in nuvio_items:
+            LAST_RESULTS[idx] = item
+            out.append(f"**{idx}.** [{item['source']}] {item['title']}")
+            idx += 1
+    else:
+        out.append("No streams found across Nuvio plugins.")
     return "\n".join(out)
 
 
@@ -366,7 +376,7 @@ async def ask_groq(user_text: str) -> str:
                 "to use tools: search_media (search any movie/series by title across Stremio/Nuvio), download_direct (aria2), "
                 "download_torrent (qBittorrent), or get_download_status. "
                 "IMPORTANT: NEVER start a download (download_direct or download_torrent) unless the user explicitly asks to download or confirms a specific result. "
-                "When searching, ALWAYS show the list of results first with full details (addon/source, filename, quality, codec, audio, size, and link) without stripping them, and ask which one to download."
+                "When `search_media` returns results, output the numbered lines VERBATIM (copy each numbered line exactly as returned—do NOT summarize or drop filenames, languages, or tags), then ask which number to download."
             ),
         },
         {"role": "user", "content": user_text},
@@ -382,10 +392,14 @@ async def ask_groq(user_text: str) -> str:
                     "tool_choice": "none" if step == 4 else "auto",
                     "reasoning_effort": "low",
                 }
-                async with session.post(endpoint, headers=headers, json=payload, timeout=30) as resp:
-                    data = await resp.json()
-                    if not isinstance(data, list) and "choices" in data:
-                        break
+                try:
+                    async with session.post(endpoint, headers=headers, json=payload, timeout=20) as resp:
+                        data = await resp.json()
+                        if not isinstance(data, list) and "choices" in data:
+                            break
+                except Exception:
+                    data = None
+                    continue
             if not data or isinstance(data, list) or "choices" not in data:
                 return f"API error: {str(data)[:500]}"
             msg = data["choices"][0]["message"]
@@ -396,7 +410,9 @@ async def ask_groq(user_text: str) -> str:
                 fn_name = tc["function"]["name"]
                 fn_args = json.loads(tc["function"]["arguments"] or "{}")
                 result = await run_tool(fn_name, fn_args)
-                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result[:12000]})
+                if fn_name == "search_media":
+                    return f"{result}\n\nReply with the number to download."
+                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result[:4000]})
         return "Could not complete request."
 
 
@@ -439,8 +455,15 @@ async def on_message(message: discord.Message):
             prompt = f"Previous bot message:\n{prev}\n\nUser reply: {prompt}"
         async with message.channel.typing():
             reply = await ask_groq(prompt)
-            for i in range(0, len(reply), 1900):
-                await message.reply(reply[i:i + 1900])
+            chunk = ""
+            for line in reply.splitlines(keepends=True):
+                if len(chunk) + len(line) > 1900:
+                    await message.reply(chunk)
+                    chunk = line
+                else:
+                    chunk += line
+            if chunk:
+                await message.reply(chunk)
 
 
 @bot.tree.command(name="dl_direct", description="Download a direct HTTP/HTTPS link with aria2")
@@ -565,8 +588,20 @@ async def addon_list(interaction: discord.Interaction):
     if not addons:
         await interaction.response.send_message("No Stremio addons configured. Use `/addon_add <url>`.")
         return
-    lines = [f"- **{a['name']}**: `{a['url']}`" for a in addons]
-    await interaction.response.send_message("\n".join(lines))
+    chunks = []
+    cur = ""
+    for a in addons:
+        line = f"- **{a['name']}**: `{a['url']}`\n"
+        if len(cur) + len(line) > 1900:
+            chunks.append(cur)
+            cur = line
+        else:
+            cur += line
+    if cur:
+        chunks.append(cur)
+    await interaction.response.send_message(chunks[0])
+    for c in chunks[1:]:
+        await interaction.followup.send(c)
 
 
 @bot.tree.command(name="nuvio_add", description="Add a Nuvio JS plugin by raw .js URL")
