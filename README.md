@@ -44,7 +44,9 @@ Discord (@mention / reply / slash commands)
 
 - **⚡ 90% Token Optimization:** Search results stream directly to Discord without a second LLM pass—instant replies with full filenames, codecs, audio, and sizes.
 - **🔢 Clean Numbered Selection:** Long URLs stay hidden; reply with a number (e.g., `1`) to start downloading.
-- **🎬 Jellyfin-Ready Organization:** Automatically creates `/srv/media/movies/<Title (Year)>/<Title (Year)>.mp4` and downloads `<Title (Year)>.en.srt` via stream subtitles or **OpenSubtitles** fallback.
+- **🎬 Jellyfin-Ready Organization:** Automatically creates `/srv/media/movies/<Title (Year)>/<Title (Year)>.mp4` (and `Season XX/<Show> SXXEXX.mp4` for TV) with `<Title (Year)>.en.srt` via stream subtitles or **OpenSubtitles** fallback.
+- **☁️ Smart >5 GB Storage Rule:** Files **≤ 5 GB** save to local VPS disk; files **> 5 GB** automatically route to your **rclone** Google Drive mount (`/srv/media/cloud/`) for direct Jellyfin streaming.
+- **🔔 Completion Alerts & Auto-Scan:** Pings Discord when a download finishes and triggers a Jellyfin library refresh (`JELLYFIN_API_KEY`).
 - **🌐 Split-Tunneling:** Routes only blocked domains (`api.wecollege.net`, `cncverse.dpdns.org`) through **Cloudflare WARP (`wireproxy`)** while keeping SSH, Jellyfin, and normal addons direct.
 - **🔄 Gemini Fallback & Switcher:** Automatically falls back across 6 Gemini models on `503`/timeout errors, with `/models` to switch the active primary model on the fly.
 

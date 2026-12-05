@@ -17,6 +17,8 @@ QB_URL = os.getenv("QB_URL", "http://127.0.0.1:8080")
 QB_USER = os.getenv("QB_USER", "admin")
 QB_PASS = os.getenv("QB_PASS", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+JELLYFIN_URL = os.getenv("JELLYFIN_URL", "http://127.0.0.1:8096").rstrip("/")
+JELLYFIN_API_KEY = os.getenv("JELLYFIN_API_KEY", "").strip()
 VPN_PROXY_URL = os.getenv("VPN_PROXY_URL", "").strip() or None
 VPN_DOMAINS = ("cncverse.dpdns.org", "api.wecollege.net")
 
@@ -29,12 +31,40 @@ def _proxy_for(url: str) -> str | None:
 ADDONS_FILE = "/home/ubuntu/media-bot/addons.json"
 LAST_RESULTS: dict[int, dict[str, str]] = {}
 YTDLP_JOBS: dict[str, dict] = {}
+LAST_CHANNEL_ID: int | None = None
 
-DEST_DIRS = {
+
+async def trigger_jellyfin_scan():
+    if not JELLYFIN_API_KEY:
+        return
+    try:
+        async with aiohttp.ClientSession() as session:
+            await session.post(
+                f"{JELLYFIN_URL}/Library/Refresh",
+                headers={"X-Emby-Token": JELLYFIN_API_KEY},
+                timeout=8,
+            )
+    except Exception:
+        pass
+
+
+async def notify_channel(text: str):
+    if LAST_CHANNEL_ID:
+        ch = bot.get_channel(LAST_CHANNEL_ID)
+        if ch:
+            await ch.send(text)
+
+LOCAL_DIRS = {
     "downloads": "/srv/media/downloads",
     "movies": "/srv/media/movies",
     "shows": "/srv/media/shows",
 }
+CLOUD_DIRS = {
+    "downloads": "/srv/media/cloud/downloads",
+    "movies": "/srv/media/cloud/movies",
+    "shows": "/srv/media/cloud/shows",
+}
+DEST_DIRS = LOCAL_DIRS
 
 TOOLS = [
     {
@@ -367,6 +397,8 @@ async def search_media_all(
             item["meta_title"] = title_label
             item["stream_id"] = stream_id
             item["media_type"] = media_type
+            item["season"] = season
+            item["episode"] = episode
             LAST_RESULTS[idx] = item
             out.append(f"**{idx}.** [{item['source']}] {item['title']}")
             idx += 1
@@ -379,6 +411,8 @@ async def search_media_all(
             item["meta_title"] = title_label
             item["stream_id"] = stream_id
             item["media_type"] = media_type
+            item["season"] = season
+            item["episode"] = episode
             LAST_RESULTS[idx] = item
             out.append(f"**{idx}.** [{item['source']}] {item['title']}")
             idx += 1
@@ -391,6 +425,8 @@ async def search_media_all(
             item["meta_title"] = title_label
             item["stream_id"] = stream_id
             item["media_type"] = media_type
+            item["season"] = season
+            item["episode"] = episode
             LAST_RESULTS[idx] = item
             out.append(f"**{idx}.** [{item['source']}] {item['title']}")
             idx += 1
@@ -416,11 +452,39 @@ async def run_tool(name: str, args: dict) -> str:
         item = LAST_RESULTS.get(num)
         if not item:
             return f"Result #{num} not found. Please search again."
-        save_dir = DEST_DIRS.get(args.get("folder", "movies"), DEST_DIRS["movies"])
-        meta_title = "".join(c for c in (item.get("meta_title") or f"media_{num}") if c.isalnum() or c in " ()-_.").strip()
-        target_dir = os.path.join(save_dir, meta_title)
-        os.makedirs(target_dir, exist_ok=True)
+        is_tv = item.get("media_type") == "series"
+        default_folder = "shows" if is_tv else "movies"
+        folder_key = args.get("folder") or default_folder
         link = item["link"]
+
+        # Smart >5GB rule: >5GB -> rclone cloud, <=5GB -> local VPS disk
+        is_large = False
+        import re as _re
+        for m in _re.finditer(r"(\d+(?:\.\d+)?)\s*(?:gb|gib)", (item.get("title") or "").lower()):
+            if float(m.group(1)) > 5.0:
+                is_large = True
+                break
+        if not is_large and link.startswith("http"):
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.head(link, headers={"User-Agent": "Mozilla/5.0"}, proxy=_proxy_for(link), timeout=4, allow_redirects=True) as hr:
+                        cl = int(hr.headers.get("Content-Length", 0))
+                        if cl > 5 * 1024 * 1024 * 1024:
+                            is_large = True
+            except Exception:
+                pass
+        base_map = CLOUD_DIRS if is_large else LOCAL_DIRS
+        save_dir = base_map.get(folder_key, base_map[default_folder])
+
+        meta_title = "".join(c for c in (item.get("meta_title") or f"media_{num}") if c.isalnum() or c in " ()-_.").strip()
+        if is_tv and item.get("season") and item.get("episode"):
+            s_num, e_num = int(item["season"]), int(item["episode"])
+            target_dir = os.path.join(save_dir, meta_title, f"Season {s_num:02d}")
+            file_base = f"{meta_title} S{s_num:02d}E{e_num:02d}"
+        else:
+            target_dir = os.path.join(save_dir, meta_title)
+            file_base = meta_title
+        os.makedirs(target_dir, exist_ok=True)
 
         # Download English subtitle (stream subtitles first, then OpenSubtitles fallback)
         subs = list(item.get("subtitles") or [])
@@ -445,7 +509,7 @@ async def run_tool(name: str, args: dict) -> str:
         if subs:
             sub_url = subs[0]
             sub_ext = "vtt" if ".vtt" in sub_url.lower() else "srt"
-            sub_path = os.path.join(target_dir, f"{meta_title}.en.{sub_ext}")
+            sub_path = os.path.join(target_dir, f"{file_base}.en.{sub_ext}")
             try:
                 async with aiohttp.ClientSession() as session:
                     async with session.get(sub_url, headers={"User-Agent": "Mozilla/5.0"}, proxy=_proxy_for(sub_url), timeout=10) as sr:
@@ -469,7 +533,7 @@ async def run_tool(name: str, args: dict) -> str:
                 yt_params.extend(["--referer", "https://www.vidy.st/"])
                 if VPN_PROXY_URL:
                     yt_params.extend(["--proxy", VPN_PROXY_URL])
-            out_tmpl = os.path.join(target_dir, f"{meta_title}.%(ext)s")
+            out_tmpl = os.path.join(target_dir, f"{file_base}.%(ext)s")
             job_id = f"hls_{num}_{int(datetime.now().timestamp())}"
             yt_cmd = ["/home/ubuntu/media-bot/venv/bin/yt-dlp", *yt_params, "--newline", "-o", out_tmpl, link]
             proc = await asyncio.create_subprocess_exec(
@@ -488,12 +552,18 @@ async def run_tool(name: str, args: dict) -> str:
                         elif "ERROR:" in line:
                             last_err = line[:90]
                     await p.wait()
-                    YTDLP_JOBS[jid]["progress"] = "Finished" if p.returncode == 0 else (last_err or f"Failed (code {p.returncode})")
+                    ok = p.returncode == 0
+                    YTDLP_JOBS[jid]["progress"] = "Finished" if ok else (last_err or f"Failed (code {p.returncode})")
+                    if ok:
+                        await trigger_jellyfin_scan()
+                        await notify_channel(f"✅ Download finished: **{file_base}** → `{target_dir}`")
+                    else:
+                        await notify_channel(f"❌ Download failed: **{file_base}** ({YTDLP_JOBS[jid]['progress']})")
                 finally:
                     YTDLP_JOBS[jid]["done"] = True
             asyncio.create_task(_watch_ytdlp(job_id, proc))
             return f"Started HLS download #{num} with **yt-dlp** (`-N 16`) → `{target_dir}`{sub_note} (check `/status`)"
-        res = await aria2_rpc("aria2.addUri", [[link], {"dir": target_dir, "out": f"{meta_title}.mp4"}])
+        res = await aria2_rpc("aria2.addUri", [[link], {"dir": target_dir, "out": f"{file_base}.mp4"}])
         return f"Started download #{num} in aria2 (`{target_dir}`){sub_note}: {json.dumps(res)}"
     if name == "download_direct":
         save_dir = DEST_DIRS.get(args.get("folder", "downloads"), DEST_DIRS["downloads"])
@@ -609,6 +679,8 @@ async def on_message(message: discord.Message):
         if is_reply_to_bot:
             prev = message.reference.resolved.content
             prompt = f"Previous bot message:\n{prev}\n\nUser reply: {prompt}"
+        global LAST_CHANNEL_ID
+        LAST_CHANNEL_ID = message.channel.id
         async with message.channel.typing():
             reply = await ask_groq(prompt)
             chunk = ""
