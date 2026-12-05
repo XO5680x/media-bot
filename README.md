@@ -1,44 +1,63 @@
-# Media-Bot (Samantha)
+<div align="center">
 
-A lightweight, low-RAM Discord media server assistant for Linux VPS setups. It chats naturally using **Google Gemini** (with automatic model fallback), searches **Stremio addons** and **Nuvio JS plugins** in parallel, and dispatches downloads to **aria2** or **qBittorrent-nox** for **Jellyfin**.
+# 🎬 Media-Bot (Samantha)
+
+**A lightweight, low-RAM Discord-to-Jellyfin media automation stack**
+
+[![Python](https://img.shields.io/badge/Python-3.12+-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
+[![Dart](https://img.shields.io/badge/VyseTV_Engine-Dart_AOT-0175C2?style=for-the-badge&logo=dart&logoColor=white)](https://dart.dev)
+[![Gemini](https://img.shields.io/badge/AI-Google_Gemini-4285F4?style=for-the-badge&logo=google&logoColor=white)](https://ai.google.dev)
+[![Jellyfin](https://img.shields.io/badge/Media-Jellyfin-00A4DC?style=for-the-badge&logo=jellyfin&logoColor=white)](https://jellyfin.org)
+
+</div>
 
 ---
 
-## Architecture
+## ✨ Overview
+
+Built specifically for **1 GB RAM Linux VPS** servers, **Media-Bot** replaces heavy ARR stacks (Radarr/Sonarr/Bazarr) with a single **~17 MiB** Discord bot. It chats naturally via **Google Gemini**, searches **VyseTV**, **CNCVerse Bridge**, and **Stremio** addons in parallel, verifies live links, auto-downloads **English subtitles (`.en.srt`)**, and organizes everything for **Jellyfin**.
+
+---
+
+## 🏗️ Architecture
 
 ```text
 Discord (@mention / reply / slash commands)
    └── bot.py (Python + discord.py + APScheduler)
-         ├── AI Brain: Google Gemini (reasoning_effort: low + multi-model fallback)
-         ├── Metadata: Cinemeta (Title + Year -> IMDb ID)
-         ├── Scrapers (Parallel):
-         │     ├── Stremio Addons (SELection prioritized, 20 results + others)
-         │     └── Nuvio JS Plugins (via nuvio_runner.js / Node.js)
-         └── Downloaders:
-               ├── aria2c (JSON-RPC :6800)  -> Direct HTTP/HTTPS
-               └── qBittorrent-nox (:8080)  -> Magnets & Torrents
-                     └── /srv/media/{movies,shows,downloads} -> Jellyfin (:8096)
+         ├── 🧠 AI Brain: Google Gemini (reasoning_effort: low + 6-model fallback)
+         ├── 🔎 Metadata: Cinemeta (Title + Year -> IMDb) & TMDB
+         ├── ⚡ Parallel Search (Live-Checked):
+         │     ├── 1. VyseTV Engine (vyse_cli: Movy 17 servers + 45 scrapers)
+         │     ├── 2. CNCVerse Bridge (CNC-Extra, CNC Repo, CNC Dev, StreamX)
+         │     └── 3. Stremio Addons (Best 2x 4K + 2x 1080p per addon)
+         ├── 🌐 Split-Tunnel Proxy: Cloudflare WARP (wireproxy 127.0.0.1:8889)
+         └── ⬇️ Smart Auto-Router + OpenSubtitles (.en.srt):
+               ├── Direct MP4/MKV ──▶ aria2c (16 connections, :6800) + AriaNg (:8888)
+               ├── HLS (.m3u8)    ──▶ yt-dlp -N 16 + ffmpeg (live /status)
+               └── Magnet/Torrent ──▶ qBittorrent-nox (:8080)
+                     └── /srv/media/{movies,shows}/Title (Year)/ ──▶ Jellyfin (:8096)
 ```
 
 ---
 
-## Key Features
-- **Token-Optimized Search:** Search results bypass a second LLM pass and stream directly to Discord—cutting token usage by ~90% while preserving full filenames, codecs, audio, and sizes.
-- **Clean Numbered Selection:** Long URLs are kept out of chat; reply with a number (e.g., `1`) to download.
-- **Gemini Model Fallback & Switcher:** Automatically falls back across configured Gemini models on `503`/timeout errors, with `/models` to switch the active primary model on the fly.
-- **Parallel Scraping:** Queries all Stremio addons and Nuvio JS plugins concurrently with strict `1080p`+ filtering by default.
-- **Scheduled Downloads:** Delay direct or magnet downloads using `/schedule_dl`.
+## 🚀 Key Features
+
+- **⚡ 90% Token Optimization:** Search results stream directly to Discord without a second LLM pass—instant replies with full filenames, codecs, audio, and sizes.
+- **🔢 Clean Numbered Selection:** Long URLs stay hidden; reply with a number (e.g., `1`) to start downloading.
+- **🎬 Jellyfin-Ready Organization:** Automatically creates `/srv/media/movies/<Title (Year)>/<Title (Year)>.mp4` and downloads `<Title (Year)>.en.srt` via stream subtitles or **OpenSubtitles** fallback.
+- **🌐 Split-Tunneling:** Routes only blocked domains (`api.wecollege.net`, `cncverse.dpdns.org`) through **Cloudflare WARP (`wireproxy`)** while keeping SSH, Jellyfin, and normal addons direct.
+- **🔄 Gemini Fallback & Switcher:** Automatically falls back across 6 Gemini models on `503`/timeout errors, with `/models` to switch the active primary model on the fly.
 
 ---
 
-## Quick Start
+## 🛠️ Quick Start
 
 ### 1. Prerequisites
-- Python 3.10+ (`python3-venv`)
-- Node.js 18+ (for Nuvio `.js` plugins)
+- Python 3.10+ (`python3-venv`), `ffmpeg`
 - `aria2` (`aria2c` with JSON-RPC on `127.0.0.1:6800`)
 - `qbittorrent-nox` (WebUI on `127.0.0.1:8080`)
-- `jellyfin` (optional media server on `:8096`)
+- `jellyfin` (Media server on `:8096`)
+- *(Optional)* `vyse_cli` (compiled Dart binary for VyseTV sources) & `wireproxy` (Cloudflare WARP on `127.0.0.1:8889`)
 
 ### 2. Install
 ```bash
@@ -61,36 +80,20 @@ nano .env
 | `ARIA2_SECRET` | Your `aria2.conf` `rpc-secret` |
 | `QB_URL` | `http://127.0.0.1:8080` |
 | `QB_USER` / `QB_PASS` | qBittorrent-nox WebUI credentials |
+| `VPN_PROXY_URL` | *(Optional)* `http://127.0.0.1:8889` for `wireproxy` |
 
 ### 4. Run
 ```bash
 ./venv/bin/python bot.py
 ```
 
-*(Optional)* Run 24/7 with `systemd`:
-```ini
-[Unit]
-Description=Media Discord Bot
-After=network.target
-
-[Service]
-User=ubuntu
-WorkingDirectory=/home/ubuntu/media-bot
-ExecStart=/home/ubuntu/media-bot/venv/bin/python /home/ubuntu/media-bot/bot.py
-Restart=on-failure
-RestartSec=10
-
-[Install]
-WantedBy=multi-user.target
-```
-
 ---
 
-## Discord Commands
+## 🤖 Discord Commands
 
 ### Chat & Search
-- `@Bot <title> [year] [quality] [language]` — Search Stremio addons & Nuvio plugins.
-- **Reply with a number** (e.g. `1`) — Download that result to `/srv/media/movies` or `shows`.
+- `@Bot <title> [year] [quality] [language]` — Search VyseTV, CNCVerse Bridge, and Stremio addons.
+- **Reply with a number** (e.g. `1`) — Auto-download video + English `.en.srt` subtitle to Jellyfin.
 
 ### Slash Commands
 | Command | Description |
@@ -99,9 +102,7 @@ WantedBy=multi-user.target
 | `/addon_add <url>` | Add a Stremio addon (`manifest.json` URL) |
 | `/addon_list` | List installed Stremio addons |
 | `/addon_remove <url>` | Remove a Stremio addon |
-| `/nuvio_add <name> <raw_js_url>` | Add a Nuvio `.js` plugin |
-| `/nuvio_list` | List installed Nuvio plugins |
 | `/dl_direct <url> [folder]` | Send a direct HTTP/HTTPS link to `aria2` |
 | `/dl_torrent <magnet> [folder]` | Send a magnet/torrent to `qBittorrent-nox` |
-| `/schedule_dl <link> <minutes> [folder]` | Schedule a download |
-| `/status` | Check active `aria2` downloads |
+| `/schedule_dl <link> <minutes> [folder]` | Schedule a delayed download |
+| `/status` | Check active `aria2` & `yt-dlp` (HLS) downloads |

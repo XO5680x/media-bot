@@ -5,3 +5,6 @@ __pycache__/
 addons.json
 nuvio_plugins.json
 nuvio_plugins/
+vyse_cli
+vyse_engine/
+vysetv_src/

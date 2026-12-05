@@ -17,10 +17,18 @@ QB_URL = os.getenv("QB_URL", "http://127.0.0.1:8080")
 QB_USER = os.getenv("QB_USER", "admin")
 QB_PASS = os.getenv("QB_PASS", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+VPN_PROXY_URL = os.getenv("VPN_PROXY_URL", "").strip() or None
+VPN_DOMAINS = ("cncverse.dpdns.org", "api.wecollege.net")
+
+
+def _proxy_for(url: str) -> str | None:
+    if VPN_PROXY_URL and any(d in url for d in VPN_DOMAINS):
+        return VPN_PROXY_URL
+    return None
 
 ADDONS_FILE = "/home/ubuntu/media-bot/addons.json"
-NUVIO_FILE = "/home/ubuntu/media-bot/nuvio_plugins.json"
 LAST_RESULTS: dict[int, dict[str, str]] = {}
+YTDLP_JOBS: dict[str, dict] = {}
 
 DEST_DIRS = {
     "downloads": "/srv/media/downloads",
@@ -33,7 +41,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "search_media",
-            "description": "Search for a movie or series by title (e.g. 'Inception' or 'Breaking Bad') across Stremio addons and Nuvio plugins.",
+            "description": "Search for a movie or series by title (e.g. 'Inception' or 'Breaking Bad') across VyseTV and Stremio addons.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -150,11 +158,16 @@ async def _fetch_stremio_addon(
     url = f"{base}/stream/{media_type}/{imdb_id}.json"
     matched = []
     try:
-        async with session.get(url, timeout=12) as resp:
+        async with session.get(url, proxy=_proxy_for(url), timeout=12) as resp:
             if resp.status != 200:
                 return []
             data = await resp.json()
-            for s in data.get("streams", [])[:50]:
+            four_k = []
+            ten_eighty = []
+            other = []
+            for s in data.get("streams", []):
+                if (q_low == "1080p" or not q_low) and len(four_k) >= 2 and len(ten_eighty) >= 2:
+                    break
                 name_part = (s.get("name") or "").replace("\n", " | ").strip()
                 desc_part = (s.get("description") or s.get("title") or "").replace("\n", " | ").strip()
                 title = f"{name_part} — {desc_part}".strip(" —") or "Unknown"
@@ -163,37 +176,45 @@ async def _fetch_stremio_addon(
                 if not link:
                     continue
                 t_low = title.lower()
-                q_ok = True
-                if q_low == "1080p":
-                    q_ok = any(k in t_low for k in ("1080p", "2160p", "4k"))
-                elif q_low:
-                    q_ok = q_low in t_low
                 l_ok = (not l_low) or (l_low in t_low)
-                if q_ok and l_ok:
-                    matched.append({"source": addon.get("name", "Addon"), "title": title, "link": link})
+                if not l_ok:
+                    continue
+                item = {"source": addon.get("name", "Addon"), "title": title, "link": link}
+                if "2160p" in t_low or "4k" in t_low:
+                    four_k.append(item)
+                elif "1080p" in t_low:
+                    ten_eighty.append(item)
+                elif not q_low or q_low in t_low:
+                    other.append(item)
+            if q_low == "1080p" or not q_low:
+                matched = four_k[:2] + ten_eighty[:2]
+            else:
+                matched = (four_k + ten_eighty + other)[:limit]
     except Exception:
         return []
-    return matched[:limit]
+    return matched[:4]
 
 
 async def search_stremio_addons(
     imdb_id: str, media_type: str = "movie", quality: str | None = None, language: str | None = None
-) -> list[dict]:
+) -> tuple[list[dict], list[dict]]:
     addons = load_addons()
     if not addons:
-        return []
+        return [], []
     q_low = (quality or "").lower()
     l_low = (language or "").lower()
-    sel_addons = [a for a in addons if "selection" in a.get("name", "").lower()]
-    other_addons = [a for a in addons if "selection" not in a.get("name", "").lower()]
+    cnc_addons = [a for a in addons if "cncverse" in a.get("name", "").lower() or "cncverse" in a.get("url", "").lower()]
+    sel_addons = [a for a in addons if a not in cnc_addons and "selection" in a.get("name", "").lower()]
+    other_addons = [a for a in addons if a not in cnc_addons and a not in sel_addons]
     async with aiohttp.ClientSession() as session:
-        sel_batches = await asyncio.gather(
-            *[_fetch_stremio_addon(session, a, imdb_id, media_type, q_low, l_low, 20) for a in sel_addons]
+        cnc_batches, sel_batches, other_batches = await asyncio.gather(
+            asyncio.gather(*[_fetch_stremio_addon(session, a, imdb_id, media_type, q_low, l_low, 4) for a in cnc_addons]),
+            asyncio.gather(*[_fetch_stremio_addon(session, a, imdb_id, media_type, q_low, l_low, 4) for a in sel_addons]),
+            asyncio.gather(*[_fetch_stremio_addon(session, a, imdb_id, media_type, q_low, l_low, 4) for a in other_addons]),
         )
-        other_batches = await asyncio.gather(
-            *[_fetch_stremio_addon(session, a, imdb_id, media_type, q_low, l_low, 5) for a in other_addons]
-        )
-    return [item for batch in sel_batches for item in batch] + [item for batch in other_batches for item in batch]
+    cnc_items = [item for batch in cnc_batches for item in batch]
+    other_items = [item for batch in sel_batches for item in batch] + [item for batch in other_batches for item in batch]
+    return cnc_items, other_items
 
 
 async def resolve_imdb_id(query: str, media_type: str = "movie", year: int | None = None) -> tuple[str | None, str]:
@@ -219,39 +240,7 @@ async def resolve_imdb_id(query: str, media_type: str = "movie", year: int | Non
     return None, query
 
 
-async def _run_nuvio_plugin(
-    p: dict, imdb_id: str, media_type: str, season: int | None, episode: int | None, q_low: str, l_low: str
-) -> list[dict]:
-    cmd = ["node", "/home/ubuntu/media-bot/nuvio_runner.js", p["path"], imdb_id, media_type]
-    if season and episode:
-        cmd.extend([str(season), str(episode)])
-    matched = []
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-        )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
-        items = json.loads(stdout.decode() or "[]")
-        for s in items[:20]:
-            title = s.get("name", s.get("title", "Nuvio Stream")).replace("\n", " | ")
-            url = s.get("url", "")
-            if not url:
-                continue
-            t_low = title.lower()
-            q_ok = True
-            if q_low == "1080p":
-                q_ok = any(k in t_low for k in ("1080p", "2160p", "4k"))
-            elif q_low:
-                q_ok = q_low in t_low
-            l_ok = (not l_low) or (l_low in t_low)
-            if q_ok and l_ok:
-                matched.append({"source": f"Nuvio:{p['name']}", "title": title, "link": url})
-    except Exception:
-        return []
-    return matched[:5]
-
-
-async def search_nuvio_plugins(
+async def search_vyse_engine(
     imdb_id: str,
     media_type: str = "movie",
     season: int | None = None,
@@ -259,21 +248,81 @@ async def search_nuvio_plugins(
     quality: str | None = None,
     language: str | None = None,
 ) -> list[dict]:
-    if not os.path.exists(NUVIO_FILE):
+    if not os.path.exists("/home/ubuntu/media-bot/vyse_cli"):
         return []
+    base_imdb = imdb_id.split(":")[0]
+    tmdb_id = None
     try:
-        with open(NUVIO_FILE, "r", encoding="utf-8") as f:
-            plugins = json.load(f)
+        find_url = f"https://api.themoviedb.org/3/find/{base_imdb}?api_key=b3556f3b206e16f82df4d1f6fd4545e6&external_source=imdb_id"
+        async with aiohttp.ClientSession() as session:
+            async with session.get(find_url, timeout=8) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    key = "tv_results" if media_type == "series" else "movie_results"
+                    res_list = data.get(key) or data.get("movie_results") or data.get("tv_results") or []
+                    if res_list:
+                        tmdb_id = res_list[0].get("id")
     except Exception:
         return []
-    if not plugins:
+    if not tmdb_id:
+        return []
+    cmd = ["/home/ubuntu/media-bot/vyse_cli", str(tmdb_id), media_type]
+    if media_type == "series" and season and episode:
+        cmd.extend([str(season), str(episode)])
+    try:
+        env = os.environ.copy()
+        if VPN_PROXY_URL:
+            env["HTTPS_PROXY"] = VPN_PROXY_URL
+            env["HTTP_PROXY"] = VPN_PROXY_URL
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=18)
+        items = json.loads(stdout.decode() or "[]")
+    except Exception:
         return []
     q_low = (quality or "").lower()
     l_low = (language or "").lower()
-    batches = await asyncio.gather(
-        *[_run_nuvio_plugin(p, imdb_id, media_type, season, episode, q_low, l_low) for p in plugins]
-    )
-    return [item for batch in batches for item in batch]
+    out = []
+    for s in items:
+        title = (s.get("title") or "").strip()
+        url = s.get("url") or ""
+        if not url:
+            continue
+        t_low = title.lower()
+        q_ok = True
+        if q_low == "1080p":
+            q_ok = any(k in t_low for k in ("1080p", "2160p", "4k", "auto"))
+        elif q_low:
+            q_ok = q_low in t_low
+        l_ok = (not l_low) or (l_low in t_low)
+        if q_ok and l_ok:
+            out.append({
+                "source": s.get("source", "Vyse"),
+                "title": title,
+                "link": url,
+                "subtitles": s.get("subtitles") or [],
+            })
+    return out
+
+
+async def _filter_alive(items: list[dict]) -> list[dict]:
+    if not items:
+        return []
+    async def check(session: aiohttp.ClientSession, item: dict):
+        url = item.get("link", "")
+        if url.startswith("magnet:") or "Movy" in item.get("source", ""):
+            return item
+        try:
+            async with session.head(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=3, allow_redirects=True) as r:
+                if r.status < 400 or r.status == 405:
+                    return item
+        except Exception:
+            return None
+        return None
+    async with aiohttp.ClientSession() as session:
+        checked = await asyncio.gather(*[check(session, it) for it in items])
+    return [x for x in checked if x is not None]
 
 
 async def search_media_all(
@@ -289,30 +338,65 @@ async def search_media_all(
     if not imdb_id:
         return f"Could not find IMDb ID for `{query}`."
     stream_id = f"{imdb_id}:{season}:{episode}" if (media_type == "series" and season and episode and ":" not in imdb_id) else imdb_id
-    stremio_items, nuvio_items = await asyncio.gather(
+    (cnc_items, stremio_items), vyse_items = await asyncio.gather(
         search_stremio_addons(stream_id, media_type, quality, language),
-        search_nuvio_plugins(imdb_id, media_type, season, episode, quality, language),
+        search_vyse_engine(imdb_id, media_type, season, episode, quality, language),
     )
+    vyse_items, cnc_items, stremio_items = await asyncio.gather(
+        _filter_alive(vyse_items),
+        _filter_alive(cnc_items),
+        _filter_alive(stremio_items),
+    )
+    def _q_rank(item: dict) -> int:
+        t = (item.get("title") or "").lower()
+        if "2160p" in t or "4k" in t:
+            return 0
+        if "1080p" in t:
+            return 1
+        return 2
+
+    cnc_items.sort(key=_q_rank)
+    stremio_items.sort(key=_q_rank)
+
     LAST_RESULTS.clear()
     out = [f"**{title_label}** (`{stream_id}`)"]
     idx = 1
+    out.append("\n**VyseTV Engine:**")
+    if vyse_items:
+        for item in vyse_items:
+            item["meta_title"] = title_label
+            item["stream_id"] = stream_id
+            item["media_type"] = media_type
+            LAST_RESULTS[idx] = item
+            out.append(f"**{idx}.** [{item['source']}] {item['title']}")
+            idx += 1
+    else:
+        out.append("No streams found across VyseTV sources.")
+
+    out.append("\n**CNCVerse Bridge:**")
+    if cnc_items:
+        for item in cnc_items:
+            item["meta_title"] = title_label
+            item["stream_id"] = stream_id
+            item["media_type"] = media_type
+            LAST_RESULTS[idx] = item
+            out.append(f"**{idx}.** [{item['source']}] {item['title']}")
+            idx += 1
+    else:
+        out.append("No streams found on CNCVerse Bridge.")
+
     out.append("\n**Stremio Addons:**")
     if stremio_items:
         for item in stremio_items:
+            item["meta_title"] = title_label
+            item["stream_id"] = stream_id
+            item["media_type"] = media_type
             LAST_RESULTS[idx] = item
             out.append(f"**{idx}.** [{item['source']}] {item['title']}")
             idx += 1
     else:
         out.append("No streams found across Stremio addons.")
 
-    out.append("\n**Nuvio Plugins:**")
-    if nuvio_items:
-        for item in nuvio_items:
-            LAST_RESULTS[idx] = item
-            out.append(f"**{idx}.** [{item['source']}] {item['title']}")
-            idx += 1
-    else:
-        out.append("No streams found across Nuvio plugins.")
     return "\n".join(out)
 
 
@@ -333,12 +417,84 @@ async def run_tool(name: str, args: dict) -> str:
         if not item:
             return f"Result #{num} not found. Please search again."
         save_dir = DEST_DIRS.get(args.get("folder", "movies"), DEST_DIRS["movies"])
+        meta_title = "".join(c for c in (item.get("meta_title") or f"media_{num}") if c.isalnum() or c in " ()-_.").strip()
+        target_dir = os.path.join(save_dir, meta_title)
+        os.makedirs(target_dir, exist_ok=True)
         link = item["link"]
+
+        # Download English subtitle (stream subtitles first, then OpenSubtitles fallback)
+        subs = list(item.get("subtitles") or [])
+        sub_note = ""
+        if not subs and item.get("stream_id"):
+            mtype = item.get("media_type", "movie")
+            sid = item["stream_id"]
+            for os_base in ("https://opensubtitles-v3.strem.io", "https://opensubtitles.stremio.homes"):
+                try:
+                    async with aiohttp.ClientSession() as session:
+                        async with session.get(f"{os_base}/subtitles/{mtype}/{sid}.json", timeout=8) as osr:
+                            if osr.status == 200:
+                                osdata = await osr.json()
+                                for sub in osdata.get("subtitles", []):
+                                    if (sub.get("lang") or "").lower() in ("eng", "en", "english") and sub.get("url"):
+                                        subs.append(sub["url"])
+                                        break
+                                if subs:
+                                    break
+                except Exception:
+                    continue
+        if subs:
+            sub_url = subs[0]
+            sub_ext = "vtt" if ".vtt" in sub_url.lower() else "srt"
+            sub_path = os.path.join(target_dir, f"{meta_title}.en.{sub_ext}")
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(sub_url, headers={"User-Agent": "Mozilla/5.0"}, proxy=_proxy_for(sub_url), timeout=10) as sr:
+                        if sr.status == 200:
+                            with open(sub_path, "wb") as sf:
+                                sf.write(await sr.read())
+                            sub_note = f" + English subtitle (`.en.{sub_ext}`)"
+            except Exception:
+                pass
+
         if link.startswith("magnet:"):
-            ok = await qb_add_torrent(link, save_dir)
-            return f"Started torrent #{num} in qBittorrent (`{save_dir}`)" if ok else "Failed to add torrent."
-        res = await aria2_rpc("aria2.addUri", [[link], {"dir": save_dir}])
-        return f"Started download #{num} in aria2 (`{save_dir}`): {json.dumps(res)}"
+            ok = await qb_add_torrent(link, target_dir)
+            return f"Started torrent #{num} in qBittorrent (`{target_dir}`){sub_note}" if ok else "Failed to add torrent."
+        if ".m3u8" in link.lower() or "hls" in (item.get("title") or "").lower():
+            yt_params = [
+                "-N", "16",
+                "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "--merge-output-format", "mp4",
+            ]
+            if "Movy" in (item.get("source") or ""):
+                yt_params.extend(["--referer", "https://www.vidy.st/"])
+                if VPN_PROXY_URL:
+                    yt_params.extend(["--proxy", VPN_PROXY_URL])
+            out_tmpl = os.path.join(target_dir, f"{meta_title}.%(ext)s")
+            job_id = f"hls_{num}_{int(datetime.now().timestamp())}"
+            yt_cmd = ["/home/ubuntu/media-bot/venv/bin/yt-dlp", *yt_params, "--newline", "-o", out_tmpl, link]
+            proc = await asyncio.create_subprocess_exec(
+                *yt_cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            YTDLP_JOBS[job_id] = {"label": f"[{item.get('source')}] {meta_title}", "progress": "Starting...", "done": False}
+            async def _watch_ytdlp(jid: str, p):
+                last_err = ""
+                try:
+                    async for raw in p.stdout:
+                        line = raw.decode(errors="ignore").strip()
+                        if "[download]" in line:
+                            YTDLP_JOBS[jid]["progress"] = line.replace("[download]", "").strip()[:80]
+                        elif "ERROR:" in line:
+                            last_err = line[:90]
+                    await p.wait()
+                    YTDLP_JOBS[jid]["progress"] = "Finished" if p.returncode == 0 else (last_err or f"Failed (code {p.returncode})")
+                finally:
+                    YTDLP_JOBS[jid]["done"] = True
+            asyncio.create_task(_watch_ytdlp(job_id, proc))
+            return f"Started HLS download #{num} with **yt-dlp** (`-N 16`) → `{target_dir}`{sub_note} (check `/status`)"
+        res = await aria2_rpc("aria2.addUri", [[link], {"dir": target_dir, "out": f"{meta_title}.mp4"}])
+        return f"Started download #{num} in aria2 (`{target_dir}`){sub_note}: {json.dumps(res)}"
     if name == "download_direct":
         save_dir = DEST_DIRS.get(args.get("folder", "downloads"), DEST_DIRS["downloads"])
         res = await aria2_rpc("aria2.addUri", [[args["url"]], {"dir": save_dir}])
@@ -373,7 +529,7 @@ async def ask_groq(user_text: str) -> str:
             "role": "system",
             "content": (
                 "You are a helpful media server assistant on Discord. You can chat naturally and decide when "
-                "to use tools: search_media (search any movie/series by title across Stremio/Nuvio), download_direct (aria2), "
+                "to use tools: search_media (search any movie/series by title across VyseTV/Stremio), download_direct (aria2), "
                 "download_torrent (qBittorrent), or get_download_status. "
                 "IMPORTANT: NEVER start a download (download_direct or download_torrent) unless the user explicitly asks to download or confirms a specific result. "
                 "When `search_media` returns results, output the numbered lines VERBATIM (copy each numbered line exactly as returned—do NOT summarize or drop filenames, languages, or tags), then ask which number to download."
@@ -521,22 +677,29 @@ async def schedule_dl(interaction: discord.Interaction, link: str, delay_minutes
     await interaction.response.send_message(f"Scheduled for `{run_at.strftime('%Y-%m-%d %H:%M:%S')}` → `{save_dir}`")
 
 
-@bot.tree.command(name="status", description="Show active aria2 downloads")
+@bot.tree.command(name="status", description="Show active aria2 and yt-dlp (HLS) downloads")
 async def status(interaction: discord.Interaction):
     await interaction.response.defer(thinking=True)
     res = await aria2_rpc("aria2.tellActive", [])
     items = res.get("result", [])
-    if not items:
-        await interaction.followup.send("No active `aria2` downloads.")
-        return
     lines = []
-    for item in items[:10]:
-        total = int(item.get("totalLength", 0))
-        done = int(item.get("completedLength", 0))
-        pct = f"{(done / total * 100):.1f}%" if total > 0 else "0%"
-        speed_mb = int(item.get("downloadSpeed", 0)) / (1024 * 1024)
-        lines.append(f"- `{item.get('gid')}`: {pct} ({speed_mb:.2f} MB/s)")
-    await interaction.followup.send("\n".join(lines))
+    if items:
+        lines.append("**aria2 Downloads:**")
+        for item in items[:10]:
+            total = int(item.get("totalLength", 0))
+            done = int(item.get("completedLength", 0))
+            pct = f"{(done / total * 100):.1f}%" if total > 0 else "0%"
+            speed_mb = int(item.get("downloadSpeed", 0)) / (1024 * 1024)
+            lines.append(f"- `{item.get('gid')}`: {pct} ({speed_mb:.2f} MB/s)")
+    active_hls = [(k, v) for k, v in YTDLP_JOBS.items() if not v["done"]]
+    recent_hls = [(k, v) for k, v in list(YTDLP_JOBS.items())[-3:] if v["done"]]
+    if active_hls or recent_hls:
+        lines.append("\n**yt-dlp (HLS) Downloads:**")
+        for k, v in active_hls:
+            lines.append(f"- {v['label']}: `{v['progress']}`")
+        for k, v in recent_hls:
+            lines.append(f"- {v['label']}: `{v['progress']}`")
+    await interaction.followup.send("\n".join(lines) if lines else "No active `aria2` or `yt-dlp` downloads.")
 
 
 @bot.tree.command(name="addon_add", description="Add a Stremio extension/addon URL")
@@ -549,6 +712,7 @@ async def addon_add(interaction: discord.Interaction, url: str):
             async with session.get(
                 f"{base}/manifest.json",
                 headers={"User-Agent": "Mozilla/5.0"},
+                proxy=_proxy_for(base),
                 timeout=10,
             ) as resp:
                 if resp.status != 200:
@@ -602,54 +766,6 @@ async def addon_list(interaction: discord.Interaction):
     await interaction.response.send_message(chunks[0])
     for c in chunks[1:]:
         await interaction.followup.send(c)
-
-
-@bot.tree.command(name="nuvio_add", description="Add a Nuvio JS plugin by raw .js URL")
-@app_commands.describe(name="Short plugin name", url="Raw .js URL of the Nuvio plugin")
-async def nuvio_add(interaction: discord.Interaction, name: str, url: str):
-    await interaction.response.defer(thinking=True)
-    os.makedirs("/home/ubuntu/media-bot/nuvio_plugins", exist_ok=True)
-    safe_name = "".join(c for c in name if c.isalnum() or c in "-_") or "plugin"
-    dest = f"/home/ubuntu/media-bot/nuvio_plugins/{safe_name}.js"
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                url.strip(),
-                headers={"User-Agent": "Mozilla/5.0"},
-                timeout=15,
-            ) as resp:
-                if resp.status != 200:
-                    await interaction.followup.send(f"Failed to download plugin (HTTP {resp.status}).")
-                    return
-                code = await resp.text()
-        with open(dest, "w", encoding="utf-8") as f:
-            f.write(code)
-    except Exception as e:
-        await interaction.followup.send(f"Error downloading plugin: `{e}`")
-        return
-
-    plugins = []
-    if os.path.exists(NUVIO_FILE):
-        with open(NUVIO_FILE, "r", encoding="utf-8") as f:
-            plugins = json.load(f)
-    plugins = [p for p in plugins if p["name"] != safe_name]
-    plugins.append({"name": safe_name, "url": url.strip(), "path": dest})
-    with open(NUVIO_FILE, "w", encoding="utf-8") as f:
-        json.dump(plugins, f, indent=2)
-    await interaction.followup.send(f"Added Nuvio plugin **{safe_name}**.")
-
-
-@bot.tree.command(name="nuvio_list", description="List installed Nuvio JS plugins")
-async def nuvio_list(interaction: discord.Interaction):
-    if not os.path.exists(NUVIO_FILE):
-        await interaction.response.send_message("No Nuvio plugins installed. Use `/nuvio_add <name> <url>`.")
-        return
-    with open(NUVIO_FILE, "r", encoding="utf-8") as f:
-        plugins = json.load(f)
-    if not plugins:
-        await interaction.response.send_message("No Nuvio plugins installed.")
-        return
-    await interaction.response.send_message("\n".join(f"- **{p['name']}**: `{p['url']}`" for p in plugins))
 
 
 @bot.tree.command(name="models", description="Show or switch the active Gemini model")
