@@ -101,10 +101,21 @@ nano .env
 | Command | Description |
 |---|---|
 | `/models [select]` | View or switch the active Gemini model |
+| `/quality [mode]` | Set default quality filter (`1080p+`, `4k`, `720p`, `all`) |
+| `/max_size <gb>` | Set max file size in GB (`0` = unlimited) |
+| `/filter_on` / `/filter_off` | Enable or disable filtering for all Stremio addons |
+| `/addon_unfilter <addon>` | Toggle raw unfiltered search for a single addon |
+| `/addon_search <addon> <query>` | Search a single addon for one task |
 | `/addon_add <url>` | Add a Stremio addon (`manifest.json` URL) |
 | `/addon_list` | List installed Stremio addons |
 | `/addon_remove <url>` | Remove a Stremio addon |
 | `/dl_direct <url> [folder]` | Send a direct HTTP/HTTPS link to `aria2` |
 | `/dl_torrent <magnet> [folder]` | Send a magnet/torrent to `qBittorrent-nox` |
 | `/schedule_dl <link> <minutes> [folder]` | Schedule a delayed download |
-| `/status` | Check active `aria2` & `yt-dlp` (HLS) downloads |
+| `/status` | Check active `aria2`, `yt-dlp`, & `qBittorrent` downloads |
+| `/queue` | Show `qBittorrent-nox` torrents |
+| `/pause <gid>` / `/resume <gid>` | Pause or resume `aria2` downloads |
+| `/sub_search <title> [lang]` | Fetch subtitles from OpenSubtitles |
+| `/jellyfin_scan` / `/recent` | Trigger Jellyfin scan or view latest items |
+| `/disk` / `/delete <title>` | Check storage or delete a media folder |
+| `/services` / `/speedtest` | Check VPS service RAM/status or network speed |

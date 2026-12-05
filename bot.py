@@ -29,9 +29,67 @@ def _proxy_for(url: str) -> str | None:
     return None
 
 ADDONS_FILE = "/home/ubuntu/media-bot/addons.json"
-LAST_RESULTS: dict[int, dict[str, str]] = {}
+USER_DATA_FILE = "/home/ubuntu/media-bot/user_data.json"
+USER_RESULTS_FILE = "/home/ubuntu/media-bot/user_results.json"
+UNFILTERED_FILE = "/home/ubuntu/media-bot/unfiltered_addons.json"
+
+
+def _load_unfiltered() -> list[str]:
+    if os.path.exists(UNFILTERED_FILE):
+        try:
+            return json.load(open(UNFILTERED_FILE, "r", encoding="utf-8"))
+        except Exception:
+            pass
+    return []
+
+
+def _save_unfiltered(items: list[str]):
+    with open(UNFILTERED_FILE, "w", encoding="utf-8") as f:
+        json.dump(items, f, indent=2)
+USER_RESULTS: dict[int, dict[int, dict[str, str]]] = {}
+USER_MEMORY: dict[int, list[dict[str, str]]] = {}
 YTDLP_JOBS: dict[str, dict] = {}
-LAST_CHANNEL_ID: int | None = None
+CURRENT_USER_ID: int | None = None
+CURRENT_CHANNEL_ID: int | None = None
+
+
+def _load_user_memory():
+    if os.path.exists(USER_RESULTS_FILE):
+        try:
+            raw_r = json.load(open(USER_RESULTS_FILE, "r", encoding="utf-8"))
+            for k, v in raw_r.items():
+                USER_RESULTS[int(k)] = {int(ik): iv for ik, iv in v.items()}
+        except Exception:
+            pass
+    if os.path.exists(USER_DATA_FILE):
+        try:
+            raw = json.load(open(USER_DATA_FILE, "r", encoding="utf-8"))
+            for k, v in raw.items():
+                USER_MEMORY[int(k)] = v
+        except Exception:
+            pass
+
+
+def _save_user_results():
+    try:
+        with open(USER_RESULTS_FILE, "w", encoding="utf-8") as f:
+            json.dump({str(k): {str(ik): iv for ik, iv in v.items()} for k, v in USER_RESULTS.items()}, f)
+    except Exception:
+        pass
+
+
+def _save_user_memory():
+    try:
+        with open(USER_DATA_FILE, "w", encoding="utf-8") as f:
+            json.dump({str(k): v[-10:] for k, v in USER_MEMORY.items()}, f)
+    except Exception:
+        pass
+
+
+_load_user_memory()
+DEFAULT_QUALITY: str = "1080p"
+MAX_SIZE_GB: float = 0.0
+GLOBAL_FILTER: bool = False
 
 
 async def trigger_jellyfin_scan():
@@ -48,11 +106,12 @@ async def trigger_jellyfin_scan():
         pass
 
 
-async def notify_channel(text: str):
-    if LAST_CHANNEL_ID:
-        ch = bot.get_channel(LAST_CHANNEL_ID)
+async def notify_user(channel_id: int | None, user_id: int | None, text: str):
+    if channel_id:
+        ch = bot.get_channel(channel_id)
         if ch:
-            await ch.send(text)
+            prefix = f"<@{user_id}> " if user_id else ""
+            await ch.send(f"{prefix}{text}")
 
 LOCAL_DIRS = {
     "downloads": "/srv/media/downloads",
@@ -156,7 +215,7 @@ async def aria2_rpc(method: str, params: list):
 
 
 async def qb_add_torrent(magnet_or_url: str, savepath: str) -> bool:
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True), headers={"Referer": QB_URL}) as session:
         login_data = {"username": QB_USER, "password": QB_PASS}
         async with session.post(f"{QB_URL}/api/v2/auth/login", data=login_data, timeout=10) as resp:
             if resp.status != 200:
@@ -181,8 +240,19 @@ def save_addons(addons: list[dict]):
         json.dump(addons, f, indent=2)
 
 
+import re as _re
+
+
+def _parse_size_gb(title: str) -> float:
+    m = _re.search(r"(\d+(?:\.\d+)?)\s*(gb|gib|mb|mib)", title.lower())
+    if not m:
+        return 999.0
+    val = float(m.group(1))
+    return val / 1024.0 if m.group(2).startswith("m") else val
+
+
 async def _fetch_stremio_addon(
-    session: aiohttp.ClientSession, addon: dict, imdb_id: str, media_type: str, q_low: str, l_low: str, limit: int = 5
+    session: aiohttp.ClientSession, addon: dict, imdb_id: str, media_type: str, q_low: str, l_low: str, limit: int = 5, skip_filter: bool = False
 ) -> list[str]:
     base = addon["url"].rstrip("/")
     url = f"{base}/stream/{media_type}/{imdb_id}.json"
@@ -196,8 +266,6 @@ async def _fetch_stremio_addon(
             ten_eighty = []
             other = []
             for s in data.get("streams", []):
-                if (q_low == "1080p" or not q_low) and len(four_k) >= 2 and len(ten_eighty) >= 2:
-                    break
                 name_part = (s.get("name") or "").replace("\n", " | ").strip()
                 desc_part = (s.get("description") or s.get("title") or "").replace("\n", " | ").strip()
                 title = f"{name_part} — {desc_part}".strip(" —") or "Unknown"
@@ -209,6 +277,13 @@ async def _fetch_stremio_addon(
                 l_ok = (not l_low) or (l_low in t_low)
                 if not l_ok:
                     continue
+                if skip_filter:
+                    other.append({"source": addon.get("name", "Addon"), "title": title, "link": link})
+                    continue
+                if MAX_SIZE_GB > 0:
+                    sz = _parse_size_gb(title)
+                    if sz != 999.0 and sz > MAX_SIZE_GB:
+                        continue
                 item = {"source": addon.get("name", "Addon"), "title": title, "link": link}
                 if "2160p" in t_low or "4k" in t_low:
                     four_k.append(item)
@@ -216,19 +291,37 @@ async def _fetch_stremio_addon(
                     ten_eighty.append(item)
                 elif not q_low or q_low in t_low:
                     other.append(item)
+            if skip_filter:
+                return other[:20]
+
+            def _big_and_small(lst: list[dict]) -> list[dict]:
+                if len(lst) <= 2:
+                    return lst
+                by_sz = sorted(lst, key=lambda x: _parse_size_gb(x["title"]))
+                return [by_sz[-1], by_sz[0]]
+
             if q_low == "1080p" or not q_low:
-                matched = four_k[:2] + ten_eighty[:2]
+                picked = _big_and_small(four_k) + _big_and_small(ten_eighty)
+                pool = sorted(
+                    [x for x in (four_k + ten_eighty) if x not in picked],
+                    key=lambda x: _parse_size_gb(x["title"]),
+                )
+                compressed = [x for x in pool if _parse_size_gb(x["title"]) <= 12.0][:2] or pool[:2]
+                matched = (picked + compressed)[:6]
             else:
-                matched = (four_k + ten_eighty + other)[:limit]
+                matched = sorted(four_k + ten_eighty + other, key=lambda x: _parse_size_gb(x["title"]))[:limit]
     except Exception:
         return []
-    return matched[:4]
+    return matched[:6]
 
 
 async def search_stremio_addons(
-    imdb_id: str, media_type: str = "movie", quality: str | None = None, language: str | None = None
+    imdb_id: str, media_type: str = "movie", quality: str | None = None, language: str | None = None, addon_filter: str | None = None
 ) -> tuple[list[dict], list[dict]]:
     addons = load_addons()
+    if addon_filter:
+        af = addon_filter.lower()
+        addons = [a for a in addons if af in a.get("name", "").lower()]
     if not addons:
         return [], []
     q_low = (quality or "").lower()
@@ -238,9 +331,9 @@ async def search_stremio_addons(
     other_addons = [a for a in addons if a not in cnc_addons and a not in sel_addons]
     async with aiohttp.ClientSession() as session:
         cnc_batches, sel_batches, other_batches = await asyncio.gather(
-            asyncio.gather(*[_fetch_stremio_addon(session, a, imdb_id, media_type, q_low, l_low, 4) for a in cnc_addons]),
-            asyncio.gather(*[_fetch_stremio_addon(session, a, imdb_id, media_type, q_low, l_low, 4) for a in sel_addons]),
-            asyncio.gather(*[_fetch_stremio_addon(session, a, imdb_id, media_type, q_low, l_low, 4) for a in other_addons]),
+            asyncio.gather(*[_fetch_stremio_addon(session, a, imdb_id, media_type, q_low, l_low, 10, skip_filter=True) for a in cnc_addons]),
+            asyncio.gather(*[_fetch_stremio_addon(session, a, imdb_id, media_type, q_low, l_low, 6, skip_filter=(not GLOBAL_FILTER) or any(u in a.get("name","").lower() for u in _load_unfiltered())) for a in sel_addons]),
+            asyncio.gather(*[_fetch_stremio_addon(session, a, imdb_id, media_type, q_low, l_low, 6, skip_filter=(not GLOBAL_FILTER) or any(u in a.get("name","").lower() for u in _load_unfiltered())) for a in other_addons]),
         )
     cnc_items = [item for batch in cnc_batches for item in batch]
     other_items = [item for batch in sel_batches for item in batch] + [item for batch in other_batches for item in batch]
@@ -311,28 +404,18 @@ async def search_vyse_engine(
         items = json.loads(stdout.decode() or "[]")
     except Exception:
         return []
-    q_low = (quality or "").lower()
-    l_low = (language or "").lower()
     out = []
     for s in items:
         title = (s.get("title") or "").strip()
         url = s.get("url") or ""
         if not url:
             continue
-        t_low = title.lower()
-        q_ok = True
-        if q_low == "1080p":
-            q_ok = any(k in t_low for k in ("1080p", "2160p", "4k", "auto"))
-        elif q_low:
-            q_ok = q_low in t_low
-        l_ok = (not l_low) or (l_low in t_low)
-        if q_ok and l_ok:
-            out.append({
-                "source": s.get("source", "Vyse"),
-                "title": title,
-                "link": url,
-                "subtitles": s.get("subtitles") or [],
-            })
+        out.append({
+            "source": s.get("source", "Vyse"),
+            "title": title,
+            "link": url,
+            "subtitles": s.get("subtitles") or [],
+        })
     return out
 
 
@@ -343,9 +426,17 @@ async def _filter_alive(items: list[dict]) -> list[dict]:
         url = item.get("link", "")
         if url.startswith("magnet:") or "Movy" in item.get("source", ""):
             return item
+        hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
         try:
-            async with session.head(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=3, allow_redirects=True) as r:
-                if r.status < 400 or r.status == 405:
+            async with session.head(url, headers=hdrs, proxy=_proxy_for(url), timeout=3, allow_redirects=True) as r:
+                if r.status < 400:
+                    return item
+        except Exception:
+            pass
+        try:
+            hdrs["Range"] = "bytes=0-0"
+            async with session.get(url, headers=hdrs, proxy=_proxy_for(url), timeout=4, allow_redirects=True) as r:
+                if r.status < 400 or r.status == 416:
                     return item
         except Exception:
             return None
@@ -363,14 +454,17 @@ async def search_media_all(
     quality: str | None = None,
     language: str | None = None,
     year: int | None = None,
+    addon_filter: str | None = None,
 ) -> str:
     imdb_id, title_label = await resolve_imdb_id(query, media_type, year)
     if not imdb_id:
         return f"Could not find IMDb ID for `{query}`."
     stream_id = f"{imdb_id}:{season}:{episode}" if (media_type == "series" and season and episode and ":" not in imdb_id) else imdb_id
+    af = (addon_filter or "").lower()
+    run_vyse = (not af) or ("vyse" in af) or ("movy" in af)
     (cnc_items, stremio_items), vyse_items = await asyncio.gather(
-        search_stremio_addons(stream_id, media_type, quality, language),
-        search_vyse_engine(imdb_id, media_type, season, episode, quality, language),
+        search_stremio_addons(stream_id, media_type, quality, language, addon_filter),
+        search_vyse_engine(imdb_id, media_type, season, episode, quality, language) if run_vyse else asyncio.sleep(0, result=[]),
     )
     vyse_items, cnc_items, stremio_items = await asyncio.gather(
         _filter_alive(vyse_items),
@@ -388,7 +482,17 @@ async def search_media_all(
     cnc_items.sort(key=_q_rank)
     stremio_items.sort(key=_q_rank)
 
-    LAST_RESULTS.clear()
+    uid = CURRENT_USER_ID or 0
+    USER_RESULTS[uid] = {}
+    def _dl_tag(it: dict) -> str:
+        lnk = (it.get("link") or "").lower()
+        ttl = (it.get("title") or "").lower()
+        if lnk.startswith("magnet:") or ".torrent" in lnk:
+            return "[Torrent]"
+        if ".m3u8" in lnk or "hls" in ttl:
+            return "[HLS]"
+        return "[Direct]"
+
     out = [f"**{title_label}** (`{stream_id}`)"]
     idx = 1
     out.append("\n**VyseTV Engine:**")
@@ -399,8 +503,8 @@ async def search_media_all(
             item["media_type"] = media_type
             item["season"] = season
             item["episode"] = episode
-            LAST_RESULTS[idx] = item
-            out.append(f"**{idx}.** [{item['source']}] {item['title']}")
+            USER_RESULTS[uid][idx] = item
+            out.append(f"**{idx}.** {_dl_tag(item)} [{item['source']}] {item['title']}")
             idx += 1
     else:
         out.append("No streams found across VyseTV sources.")
@@ -413,8 +517,8 @@ async def search_media_all(
             item["media_type"] = media_type
             item["season"] = season
             item["episode"] = episode
-            LAST_RESULTS[idx] = item
-            out.append(f"**{idx}.** [{item['source']}] {item['title']}")
+            USER_RESULTS[uid][idx] = item
+            out.append(f"**{idx}.** {_dl_tag(item)} [{item['source']}] {item['title']}")
             idx += 1
     else:
         out.append("No streams found on CNCVerse Bridge.")
@@ -427,12 +531,13 @@ async def search_media_all(
             item["media_type"] = media_type
             item["season"] = season
             item["episode"] = episode
-            LAST_RESULTS[idx] = item
-            out.append(f"**{idx}.** [{item['source']}] {item['title']}")
+            USER_RESULTS[uid][idx] = item
+            out.append(f"**{idx}.** {_dl_tag(item)} [{item['source']}] {item['title']}")
             idx += 1
     else:
         out.append("No streams found across Stremio addons.")
 
+    _save_user_results()
     return "\n".join(out)
 
 
@@ -443,13 +548,15 @@ async def run_tool(name: str, args: dict) -> str:
             args.get("media_type", "movie"),
             args.get("season"),
             args.get("episode"),
-            args.get("quality") or "1080p",
+            args.get("quality") or DEFAULT_QUALITY,
             args.get("language"),
             args.get("year"),
+            args.get("addon_filter"),
         )
     if name == "download_by_number":
         num = int(args["number"])
-        item = LAST_RESULTS.get(num)
+        uid = CURRENT_USER_ID or 0
+        item = USER_RESULTS.get(uid, {}).get(num)
         if not item:
             return f"Result #{num} not found. Please search again."
         is_tv = item.get("media_type") == "series"
@@ -542,6 +649,10 @@ async def run_tool(name: str, args: dict) -> str:
                 stderr=asyncio.subprocess.STDOUT,
             )
             YTDLP_JOBS[job_id] = {"label": f"[{item.get('source')}] {meta_title}", "progress": "Starting...", "done": False}
+            if len(YTDLP_JOBS) > 10:
+                for old_k in [k for k, v in list(YTDLP_JOBS.items())[:-10] if v["done"]]:
+                    YTDLP_JOBS.pop(old_k, None)
+            job_ch, job_uid = CURRENT_CHANNEL_ID, CURRENT_USER_ID
             async def _watch_ytdlp(jid: str, p):
                 last_err = ""
                 try:
@@ -556,14 +667,17 @@ async def run_tool(name: str, args: dict) -> str:
                     YTDLP_JOBS[jid]["progress"] = "Finished" if ok else (last_err or f"Failed (code {p.returncode})")
                     if ok:
                         await trigger_jellyfin_scan()
-                        await notify_channel(f"✅ Download finished: **{file_base}** → `{target_dir}`")
+                        await notify_user(job_ch, job_uid, f"✅ Download finished: **{file_base}** → `{target_dir}`")
                     else:
-                        await notify_channel(f"❌ Download failed: **{file_base}** ({YTDLP_JOBS[jid]['progress']})")
+                        await notify_user(job_ch, job_uid, f"❌ Download failed: **{file_base}** ({YTDLP_JOBS[jid]['progress']})")
                 finally:
                     YTDLP_JOBS[jid]["done"] = True
             asyncio.create_task(_watch_ytdlp(job_id, proc))
             return f"Started HLS download #{num} with **yt-dlp** (`-N 16`) → `{target_dir}`{sub_note} (check `/status`)"
-        res = await aria2_rpc("aria2.addUri", [[link], {"dir": target_dir, "out": f"{file_base}.mp4"}])
+        aria_opts = {"dir": target_dir, "out": f"{file_base}.mp4", "header": ["User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"]}
+        if _proxy_for(link):
+            aria_opts["all-proxy"] = _proxy_for(link)
+        res = await aria2_rpc("aria2.addUri", [[link], aria_opts])
         return f"Started download #{num} in aria2 (`{target_dir}`){sub_note}: {json.dumps(res)}"
     if name == "download_direct":
         save_dir = DEST_DIRS.get(args.get("folder", "downloads"), DEST_DIRS["downloads"])
@@ -589,7 +703,7 @@ GEMINI_MODELS = [
 ]
 
 
-async def ask_groq(user_text: str) -> str:
+async def ask_groq(user_text: str, user_id: int = 0, user_name: str = "User") -> str:
     if not GEMINI_API_KEY:
         return "GEMINI_API_KEY is not set."
     endpoint = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
@@ -605,7 +719,8 @@ async def ask_groq(user_text: str) -> str:
                 "When `search_media` returns results, output the numbered lines VERBATIM (copy each numbered line exactly as returned—do NOT summarize or drop filenames, languages, or tags), then ask which number to download."
             ),
         },
-        {"role": "user", "content": user_text},
+        *USER_MEMORY.get(user_id, [])[-6:],
+        {"role": "user", "content": f"[{user_name}]: {user_text}"},
     ]
     async with aiohttp.ClientSession() as session:
         for step in range(5):
@@ -630,7 +745,12 @@ async def ask_groq(user_text: str) -> str:
                 return f"API error: {str(data)[:500]}"
             msg = data["choices"][0]["message"]
             if not msg.get("tool_calls"):
-                return msg.get("content") or "No response."
+                reply_txt = msg.get("content") or "No response."
+                hist = USER_MEMORY.setdefault(user_id, [])
+                hist.append({"role": "user", "content": user_text})
+                hist.append({"role": "assistant", "content": reply_txt[:500]})
+                _save_user_memory()
+                return reply_txt
             messages.append(msg)
             for tc in msg["tool_calls"]:
                 fn_name = tc["function"]["name"]
@@ -679,10 +799,11 @@ async def on_message(message: discord.Message):
         if is_reply_to_bot:
             prev = message.reference.resolved.content
             prompt = f"Previous bot message:\n{prev}\n\nUser reply: {prompt}"
-        global LAST_CHANNEL_ID
-        LAST_CHANNEL_ID = message.channel.id
+        global CURRENT_USER_ID, CURRENT_CHANNEL_ID
+        CURRENT_USER_ID = message.author.id
+        CURRENT_CHANNEL_ID = message.channel.id
         async with message.channel.typing():
-            reply = await ask_groq(prompt)
+            reply = await ask_groq(prompt, message.author.id, message.author.display_name)
             chunk = ""
             for line in reply.splitlines(keepends=True):
                 if len(chunk) + len(line) > 1900:
@@ -771,7 +892,18 @@ async def status(interaction: discord.Interaction):
             lines.append(f"- {v['label']}: `{v['progress']}`")
         for k, v in recent_hls:
             lines.append(f"- {v['label']}: `{v['progress']}`")
-    await interaction.followup.send("\n".join(lines) if lines else "No active `aria2` or `yt-dlp` downloads.")
+    try:
+        async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True), headers={"Referer": QB_URL}) as session:
+            await session.post(f"{QB_URL}/api/v2/auth/login", data={"username": QB_USER, "password": QB_PASS}, timeout=5)
+            async with session.get(f"{QB_URL}/api/v2/torrents/info?filter=active&limit=5", timeout=5) as qr:
+                qitems = await qr.json()
+        if qitems:
+            lines.append("\n**qBittorrent Downloads:**")
+            for t in qitems:
+                lines.append(f"- **{t['name'][:40]}**: `{t['progress']*100:.1f}%` ({t['state']})")
+    except Exception:
+        pass
+    await interaction.followup.send("\n".join(lines) if lines else "No active `aria2`, `yt-dlp`, or `qBittorrent` downloads.")
 
 
 @bot.tree.command(name="addon_add", description="Add a Stremio extension/addon URL")
@@ -840,6 +972,91 @@ async def addon_list(interaction: discord.Interaction):
         await interaction.followup.send(c)
 
 
+@bot.tree.command(name="filter_on", description="Enable quality and size filtering for all Stremio addons")
+async def filter_on_cmd(interaction: discord.Interaction):
+    global GLOBAL_FILTER
+    GLOBAL_FILTER = True
+    await interaction.response.send_message("Filtering **ENABLED** for all Stremio addons.")
+
+
+@bot.tree.command(name="filter_off", description="Disable quality and size filtering for all Stremio addons")
+async def filter_off_cmd(interaction: discord.Interaction):
+    global GLOBAL_FILTER
+    GLOBAL_FILTER = False
+    await interaction.response.send_message("Filtering **DISABLED** for all Stremio addons (raw results).")
+
+
+@bot.tree.command(name="addon_unfilter", description="Toggle raw unfiltered search for one Stremio addon")
+@app_commands.describe(addon="Addon name (e.g. Comet, SELection)", remove="Set True to re-enable filtering for this addon")
+async def addon_unfilter_cmd(interaction: discord.Interaction, addon: str, remove: bool = False):
+    items = _load_unfiltered()
+    key = addon.strip().lower()
+    if remove:
+        items = [x for x in items if x != key]
+        _save_unfiltered(items)
+        await interaction.response.send_message(f"Re-enabled filtering for **`{addon}`**.")
+    else:
+        if key not in items:
+            items.append(key)
+            _save_unfiltered(items)
+        await interaction.response.send_message(f"Disabled filtering for **`{addon}`** (returns raw results).")
+
+
+@bot.tree.command(name="addon_search", description="Search a single specific addon by name for one task")
+@app_commands.describe(addon="Addon name (e.g. Comet, SELection, CNCVerse, Vyse)", query="Movie or show title", media_type="movie or series")
+@app_commands.choices(media_type=[
+    app_commands.Choice(name="movie", value="movie"),
+    app_commands.Choice(name="series", value="series"),
+])
+async def addon_search_cmd(interaction: discord.Interaction, addon: str, query: str, media_type: str = "movie"):
+    global CURRENT_USER_ID, CURRENT_CHANNEL_ID
+    CURRENT_USER_ID = interaction.user.id
+    CURRENT_CHANNEL_ID = interaction.channel_id
+    await interaction.response.defer(thinking=True)
+    res = await search_media_all(query, media_type, quality=DEFAULT_QUALITY, addon_filter=addon)
+    res += "\n\nReply with the number to download."
+    chunk = ""
+    sent_first = False
+    for line in res.splitlines(keepends=True):
+        if len(chunk) + len(line) > 1900:
+            if not sent_first:
+                await interaction.followup.send(chunk)
+                sent_first = True
+            else:
+                await interaction.channel.send(chunk)
+            chunk = line
+        else:
+            chunk += line
+    if chunk:
+        if not sent_first:
+            await interaction.followup.send(chunk)
+        else:
+            await interaction.channel.send(chunk)
+
+
+@bot.tree.command(name="max_size", description="Set max file size in GB for search results (0 = no limit)")
+@app_commands.describe(gb="Maximum size in GB (e.g. 5, 10, or 0 for unlimited)")
+async def max_size_cmd(interaction: discord.Interaction, gb: float):
+    global MAX_SIZE_GB
+    MAX_SIZE_GB = max(0.0, gb)
+    msg = "unlimited" if MAX_SIZE_GB == 0 else f"{MAX_SIZE_GB:g} GB"
+    await interaction.response.send_message(f"Max file size filter set to **`{msg}`**.")
+
+
+@bot.tree.command(name="quality", description="Set default quality filter for searches")
+@app_commands.describe(mode="Quality filter (1080p = 4K+1080p, 4k = 4K only, 720p, all)")
+@app_commands.choices(mode=[
+    app_commands.Choice(name="1080p+ (4K & 1080p)", value="1080p"),
+    app_commands.Choice(name="4K / 2160p only", value="4k"),
+    app_commands.Choice(name="720p", value="720p"),
+    app_commands.Choice(name="All qualities", value="all"),
+])
+async def quality_cmd(interaction: discord.Interaction, mode: str):
+    global DEFAULT_QUALITY
+    DEFAULT_QUALITY = "" if mode == "all" else mode
+    await interaction.response.send_message(f"Default quality filter set to **`{mode}`**.")
+
+
 @bot.tree.command(name="models", description="Show or switch the active Gemini model")
 @app_commands.describe(select="Optional: pick a model to set as primary")
 @app_commands.choices(select=[
@@ -858,6 +1075,169 @@ async def models_cmd(interaction: discord.Interaction, select: str | None = None
         return
     lines = [f"{i+1}. `{m}` (reasoning: low){' **[ACTIVE]**' if i == 0 else ''}" for i, m in enumerate(GEMINI_MODELS)]
     await interaction.response.send_message("\n".join(lines))
+
+
+
+import shutil as _shutil
+
+
+@bot.tree.command(name="disk", description="Check free VPS local storage and rclone Drive mount")
+async def disk_cmd(interaction: discord.Interaction):
+    total, used, free = _shutil.disk_usage("/srv/media")
+    gb = 1024 ** 3
+    msg = f"**VPS Local (`/srv/media`):** {free/gb:.1f} GB free / {total/gb:.1f} GB total ({used/total*100:.0f}% used)"
+    if os.path.ismount("/srv/media/cloud"):
+        ct, cu, cf = _shutil.disk_usage("/srv/media/cloud")
+        msg += f"\n**rclone Cloud (`Steamx:`):** {cf/gb:.1f} GB free / {ct/gb:.1f} GB total"
+    await interaction.response.send_message(msg)
+
+
+@bot.tree.command(name="delete", description="Delete a movie or show folder from /srv/media")
+@app_commands.describe(title="Folder name (or partial name) to delete")
+async def delete_cmd(interaction: discord.Interaction, title: str):
+    q = title.lower().strip()
+    matches = []
+    for base in ("/srv/media/movies", "/srv/media/shows", "/srv/media/cloud/movies", "/srv/media/cloud/shows"):
+        if not os.path.exists(base):
+            continue
+        for name in os.listdir(base):
+            if q in name.lower():
+                matches.append(os.path.join(base, name))
+    if not matches:
+        await interaction.response.send_message(f"No folder matching `{title}` found.")
+        return
+    if len(matches) > 1:
+        await interaction.response.send_message("Multiple matches found, be more specific:\n" + "\n".join(f"- `{m}`" for m in matches[:10]))
+        return
+    target = matches[0]
+    _shutil.rmtree(target) if os.path.isdir(target) else os.remove(target)
+    await trigger_jellyfin_scan()
+    await interaction.response.send_message(f"Deleted `{target}` and triggered Jellyfin scan.")
+
+
+@bot.tree.command(name="queue", description="Show qBittorrent-nox torrents")
+async def queue_cmd(interaction: discord.Interaction):
+    await interaction.response.defer(thinking=True)
+    try:
+        async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True), headers={"Referer": QB_URL}) as session:
+            await session.post(f"{QB_URL}/api/v2/auth/login", data={"username": QB_USER, "password": QB_PASS}, timeout=8)
+            async with session.get(f"{QB_URL}/api/v2/torrents/info?limit=10", timeout=8) as r:
+                items = await r.json()
+        if not items:
+            await interaction.followup.send("No torrents in qBittorrent.")
+            return
+        lines = [f"- **{t['name'][:45]}**: `{t['progress']*100:.1f}%` ({t['state']})" for t in items[:10]]
+        await interaction.followup.send("\n".join(lines))
+    except Exception as e:
+        await interaction.followup.send(f"qBittorrent error: `{e}`")
+
+
+@bot.tree.command(name="pause", description="Pause an active aria2 download by GID")
+@app_commands.describe(gid="aria2 GID from /status")
+async def pause_cmd(interaction: discord.Interaction, gid: str):
+    res = await aria2_rpc("aria2.pause", [gid.strip()])
+    await interaction.response.send_message(f"Paused `{gid}`: `{res}`")
+
+
+@bot.tree.command(name="resume", description="Resume a paused aria2 download by GID")
+@app_commands.describe(gid="aria2 GID")
+async def resume_cmd(interaction: discord.Interaction, gid: str):
+    res = await aria2_rpc("aria2.unpause", [gid.strip()])
+    await interaction.response.send_message(f"Resumed `{gid}`: `{res}`")
+
+
+@bot.tree.command(name="sub_search", description="Fetch English/custom subtitle for an existing movie folder")
+@app_commands.describe(title="Movie title", lang="Language code (eng, tel, hin)")
+async def sub_search_cmd(interaction: discord.Interaction, title: str, lang: str = "eng"):
+    await interaction.response.defer(thinking=True)
+    imdb_id, label = await resolve_imdb_id(title, "movie")
+    if not imdb_id:
+        await interaction.followup.send(f"Could not find `{title}`.")
+        return
+    sub_url = None
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"https://opensubtitles-v3.strem.io/subtitles/movie/{imdb_id}.json", timeout=8) as r:
+            if r.status == 200:
+                for sub in (await r.json()).get("subtitles", []):
+                    if lang.lower() in (sub.get("lang") or "").lower() and sub.get("url"):
+                        sub_url = sub["url"]
+                        break
+    if not sub_url:
+        await interaction.followup.send(f"No `{lang}` subtitle found for **{label}**.")
+        return
+    clean_name = "".join(c for c in label if c.isalnum() or c in " ()-_.").strip()
+    dest_dir = os.path.join("/srv/media/movies", clean_name)
+    os.makedirs(dest_dir, exist_ok=True)
+    sub_path = os.path.join(dest_dir, f"{clean_name}.{lang[:2]}.srt")
+    async with aiohttp.ClientSession() as session:
+        async with session.get(sub_url, timeout=10) as sr:
+            if sr.status == 200:
+                open(sub_path, "wb").write(await sr.read())
+    await trigger_jellyfin_scan()
+    await interaction.followup.send(f"Saved subtitle to `{sub_path}`.")
+
+
+@bot.tree.command(name="jellyfin_scan", description="Trigger an instant Jellyfin library scan")
+async def jellyfin_scan_cmd(interaction: discord.Interaction):
+    await trigger_jellyfin_scan()
+    await interaction.response.send_message("Triggered Jellyfin library scan.")
+
+
+@bot.tree.command(name="recent", description="Show latest items added to Jellyfin")
+async def recent_cmd(interaction: discord.Interaction):
+    if not JELLYFIN_API_KEY:
+        await interaction.response.send_message("`JELLYFIN_API_KEY` not set.")
+        return
+    await interaction.response.defer(thinking=True)
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                f"{JELLYFIN_URL}/Items/Latest?Limit=8",
+                headers={"X-Emby-Token": JELLYFIN_API_KEY},
+                timeout=8,
+            ) as r:
+                items = await r.json()
+        lines = [f"- **{it.get('Name')}** ({it.get('ProductionYear', '')})" for it in items]
+        await interaction.followup.send("\n".join(lines) if lines else "No recent items.")
+    except Exception as e:
+        await interaction.followup.send(f"Jellyfin error: `{e}`")
+
+
+@bot.tree.command(name="services", description="Check status and RAM usage of all VPS services")
+async def services_cmd(interaction: discord.Interaction):
+    await interaction.response.defer(thinking=True)
+    svcs = ["jellyfin", "rclone-cloud", "qbittorrent-nox", "media-bot", "aria2", "wireproxy", "ariang"]
+    lines = []
+    for s in svcs:
+        proc = await asyncio.create_subprocess_exec("systemctl", "is-active", s, stdout=asyncio.subprocess.PIPE)
+        out, _ = await proc.communicate()
+        st = out.decode().strip()
+        proc2 = await asyncio.create_subprocess_exec("systemctl", "show", s, "-p", "MemoryCurrent", "--value", stdout=asyncio.subprocess.PIPE)
+        out2, _ = await proc2.communicate()
+        val = out2.decode().strip()
+        mb = f"{int(val)/1048576:.1f} MiB" if val.isdigit() else "-"
+        lines.append(f"- `{s}`: **{st}** ({mb})")
+    await interaction.followup.send("\n".join(lines))
+
+
+@bot.tree.command(name="speedtest", description="Quick VPS network and wireproxy health check")
+async def speedtest_cmd(interaction: discord.Interaction):
+    await interaction.response.defer(thinking=True)
+    async with aiohttp.ClientSession() as session:
+        t0 = datetime.now()
+        async with session.get("https://speed.cloudflare.com/__down?bytes=5000000", timeout=15) as r:
+            data = await r.read()
+        dt = (datetime.now() - t0).total_seconds()
+        mbps = (len(data) * 8 / 1e6) / max(dt, 0.01)
+        warp_ok = "offline"
+        if VPN_PROXY_URL:
+            try:
+                async with session.get("https://ifconfig.me", proxy=VPN_PROXY_URL, timeout=6) as wr:
+                    if wr.status == 200:
+                        warp_ok = "online"
+            except Exception:
+                pass
+    await interaction.followup.send(f"**VPS Speed:** `{mbps:.1f} Mbps` | **WARP Proxy:** `{warp_ok}`")
 
 
 if __name__ == "__main__":

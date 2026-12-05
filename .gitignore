@@ -8,3 +8,5 @@ nuvio_plugins/
 vyse_cli
 vyse_engine/
 vysetv_src/
+user_data.json
+user_results.json
