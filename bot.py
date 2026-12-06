@@ -674,7 +674,16 @@ async def run_tool(name: str, args: dict) -> str:
                     YTDLP_JOBS[jid]["done"] = True
             asyncio.create_task(_watch_ytdlp(job_id, proc))
             return f"Started HLS download #{num} with **yt-dlp** (`-N 16`) → `{target_dir}`{sub_note} (check `/status`)"
-        aria_opts = {"dir": target_dir, "out": f"{file_base}.mp4", "header": ["User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"]}
+        stale_ctrl = os.path.join(target_dir, f"{file_base}.mp4.aria2")
+        if os.path.exists(stale_ctrl):
+            os.remove(stale_ctrl)
+        aria_opts = {
+            "dir": target_dir,
+            "out": f"{file_base}.mp4",
+            "allow-overwrite": "true",
+            "auto-file-renaming": "false",
+            "header": ["User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"],
+        }
         if _proxy_for(link):
             aria_opts["all-proxy"] = _proxy_for(link)
         res = await aria2_rpc("aria2.addUri", [[link], aria_opts])
