@@ -7,7 +7,8 @@
 [![Python](https://img.shields.io/badge/Python-3.12+-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
 [![Dart](https://img.shields.io/badge/VyseTV_Engine-Dart_AOT-0175C2?style=for-the-badge&logo=dart&logoColor=white)](https://dart.dev)
 [![Gemini](https://img.shields.io/badge/AI-Google_Gemini-4285F4?style=for-the-badge&logo=google&logoColor=white)](https://ai.google.dev)
-[![Jellyfin](https://img.shields.io/badge/Media-Jellyfin-00A4DC?style=for-the-badge&logo=jellyfin&logoColor=white)](https://jellyfin.org)
+[![Ferrofin](https://img.shields.io/badge/Media-Ferrofin_v1.5.3_(Rust)-F74C00?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/mangoleaf/ferrofin)
+[![Abyss](https://img.shields.io/badge/Theme-Abyss_v1.2.3_+_Spotlight-14151A?style=for-the-badge)](https://github.com/AumGupta/abyss-jellyfin)
 
 </div>
 
@@ -15,7 +16,7 @@
 
 ## ✨ Overview
 
-Built specifically for **1 GB RAM Linux VPS** servers, **Media-Bot** replaces heavy ARR stacks (Radarr/Sonarr/Bazarr) with a single **~17 MiB** Discord bot. It chats naturally via **Google Gemini**, searches **VyseTV**, **CNCVerse Bridge**, and **Stremio** addons in parallel, verifies live links, auto-downloads **English subtitles (`.en.srt`)**, and organizes everything for **Jellyfin**.
+Built specifically for **1 GB RAM Linux VPS** servers, **Media-Bot** replaces heavy ARR stacks (Radarr/Sonarr/Bazarr) with a single **~17 MiB** Discord bot paired with **Ferrofin `v1.5.3` (Rust)** (~85 MiB RAM, drop-in Jellyfin-compatible) styled with **Abyss `v1.2.3` + Spotlight**. It chats naturally via **Google Gemini**, searches **VyseTV**, **CNCVerse Bridge**, and **Stremio** addons in parallel, verifies live links, auto-downloads **English subtitles (`.en.srt`)**, and organizes everything for **Ferrofin**.
 
 ---
 
@@ -35,7 +36,7 @@ Discord (@mention / reply / slash commands)
                ├── Direct MP4/MKV ──▶ aria2c (16 connections, :6800) + AriaNg (:8888)
                ├── HLS (.m3u8)    ──▶ yt-dlp -N 16 + ffmpeg (live /status)
                └── Magnet/Torrent ──▶ qBittorrent-nox (:8080)
-                     └── /srv/media/{movies,shows}/Title (Year)/ ──▶ Jellyfin (:8096)
+                     └── /srv/media/{movies,shows}/Title (Year)/ ──▶ Ferrofin (:8096, Rust + Abyss UI)
 ```
 
 ---
@@ -44,7 +45,8 @@ Discord (@mention / reply / slash commands)
 
 - **⚡ 90% Token Optimization:** Search results stream directly to Discord without a second LLM pass—instant replies with full filenames, codecs, audio, sizes, and **`[Direct]` / `[HLS]` / `[Torrent]`** tags.
 - **🔢 Clean Numbered Selection:** Long URLs stay hidden; reply with a number (e.g., `1`) to start downloading (with automatic stale `.aria2` cleanup).
-- **🎬 Jellyfin-Ready Organization:** Automatically creates `/srv/media/movies/<Title (Year)>/<Title (Year)>.mp4` (and `Season XX/<Show> SXXEXX.mp4` for TV) with `<Title (Year)>.en.srt` via stream subtitles or **OpenSubtitles** fallback.
+- **🦀 Ferrofin Rust Backend (~85 MiB RAM) + Abyss UI:** Drop-in Jellyfin-compatible Rust server styled with **Abyss `v1.2.3` + Spotlight**, Backdrops permanently enabled, and auto-restored after `apt` upgrades via [`scripts/restore-ui.sh`](scripts/restore-ui.sh).
+- **🎬 Jellyfin/Ferrofin-Ready Organization:** Automatically creates `/srv/media/movies/<Title (Year)>/<Title (Year)>.mp4` (and `Season XX/<Show> SXXEXX.mp4` for TV) with `<Title (Year)>.en.srt` via stream subtitles or **OpenSubtitles** fallback.
 - **☁️ Smart >5 GB Storage Rule:** Files **≤ 5 GB** save to local VPS disk; files **> 5 GB** automatically route to your **rclone** Google Drive mount (`/srv/media/cloud/`, 20 GB VFS cache) for direct Jellyfin streaming.
 - **🔔 Completion Alerts & Auto-Scan:** Pings Discord when a download finishes and triggers a Jellyfin library refresh (`JELLYFIN_API_KEY`).
 - **🌐 Split-Tunneling:** Routes only blocked domains (`api.wecollege.net`, `cncverse.dpdns.org`) through **Cloudflare WARP (`wireproxy`)** while keeping SSH, Jellyfin, and normal addons direct.

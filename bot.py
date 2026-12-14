@@ -1215,7 +1215,7 @@ async def recent_cmd(interaction: discord.Interaction):
 @bot.tree.command(name="services", description="Check status and RAM usage of all VPS services")
 async def services_cmd(interaction: discord.Interaction):
     await interaction.response.defer(thinking=True)
-    svcs = ["jellyfin", "rclone-cloud", "qbittorrent-nox", "media-bot", "aria2", "wireproxy", "ariang"]
+    svcs = ["ferrofin", "rclone-cloud", "qbittorrent-nox", "media-bot", "aria2", "wireproxy", "ariang"]
     lines = []
     for s in svcs:
         proc = await asyncio.create_subprocess_exec("systemctl", "is-active", s, stdout=asyncio.subprocess.PIPE)
