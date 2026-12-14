@@ -45,7 +45,7 @@ Discord (@mention / reply / slash commands)
 
 - **⚡ 90% Token Optimization:** Search results stream directly to Discord without a second LLM pass—instant replies with full filenames, codecs, audio, sizes, and **`[Direct]` / `[HLS]` / `[Torrent]`** tags.
 - **🔢 Clean Numbered Selection:** Long URLs stay hidden; reply with a number (e.g., `1`) to start downloading (with automatic stale `.aria2` cleanup).
-- **🦀 Ferrofin Rust Backend (~85 MiB RAM) + Abyss UI:** Drop-in Jellyfin-compatible Rust server styled with **Abyss `v1.2.3` + Spotlight**, Backdrops permanently enabled, and auto-restored after `apt` upgrades via [`scripts/restore-ui.sh`](scripts/restore-ui.sh).
+- **🦀 Ferrofin Rust Backend (~85 MiB RAM) + Abyss UI:** Drop-in Jellyfin-compatible Rust server styled with **Abyss `v1.2.3` + Spotlight**, Backdrops & `fMP4-HLS` Direct Streaming permanently enabled, low-CPU playback tuning (`EncodingThreadCount=1`, throttling, segment auto-deletion), and auto-restored after `apt` upgrades via [`scripts/restore-ui.sh`](scripts/restore-ui.sh).
 - **🎬 Jellyfin/Ferrofin-Ready Organization:** Automatically creates `/srv/media/movies/<Title (Year)>/<Title (Year)>.mp4` (and `Season XX/<Show> SXXEXX.mp4` for TV) with `<Title (Year)>.en.srt` via stream subtitles or **OpenSubtitles** fallback.
 - **☁️ Smart >5 GB Storage Rule:** Files **≤ 5 GB** save to local VPS disk; files **> 5 GB** automatically route to your **rclone** Google Drive mount (`/srv/media/cloud/`, 20 GB VFS cache) for direct Jellyfin streaming.
 - **🔔 Completion Alerts & Auto-Scan:** Pings Discord when a download finishes and triggers a Jellyfin library refresh (`JELLYFIN_API_KEY`).
