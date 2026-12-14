@@ -23,7 +23,7 @@ style = '<style id="hide-top-logo">body:has(#loginPage:not(.hide)) .skinHeader, 
 h = h.replace("</body>", style + "</body>", 1)
 
 if "force-backdrops" not in h:
-    script = '<script id="force-backdrops">(function(){try{localStorage.setItem("enableBackdrops","true");for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);if(k&&k.endsWith("-enableBackdrops"))localStorage.setItem(k,"true");}}catch(e){}})();</script>'
+    script = '<script id="force-backdrops">(function(){try{localStorage.setItem("enableBackdrops","true");localStorage.setItem("preferFmp4HlsContainer","true");for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);if(k&&k.endsWith("-enableBackdrops"))localStorage.setItem(k,"true");}}catch(e){}})();</script>'
     h = h.replace("</head>", script + "</head>", 1)
 
 open(p, "w", encoding="utf-8").write(h)
